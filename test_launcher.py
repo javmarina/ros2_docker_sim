@@ -1044,6 +1044,259 @@ def test_workspace_packages_filtering_and_loose_files():
             assert "package.xml" in warnings[0][1]
 
 
+def test_robot_topic_relay_bridge_and_docker_args(monkeypatch):
+    """
+    Validates:
+    - DockerService.build_docker_run_args cleanly handles relay_port vs standalone peer_ip.
+    - build_local_relay_shell_cmd produces a command well below Windows 32,767 char ceiling.
+    - RobotTopicRelayBridge caches topic registrations and latched messages (/my_map, /tf_static)
+      and replays them to late-joining Docker relay clients, plus forwards reverse frames.
+    """
+    import socket
+    import struct
+    import threading
+
+    from docker_service import DockerService
+    from utils import _RELAY_MAGIC, RobotTopicRelayBridge, build_local_relay_shell_cmd
+
+    # 1. Verify relay_port Docker args and Windows command length limit
+    relay_cmd = build_local_relay_shell_cmd(18888)
+    args_relay = DockerService.build_docker_run_args(
+        image_name="ros2-humble-nav-course:latest",
+        container_name="test_relay_rviz",
+        ros_cmd=f"{relay_cmd}ros2 launch turtlebot4_viz view_robot.launch.py",
+        domain_id="0",
+        robot_model="turtlebot4",
+        ws_path="C:/fake/ws",
+        web_port="6080",
+        peer_ip="192.168.1.142",
+        relay_port=18888,
+    )
+    args_relay_str = " ".join(args_relay)
+    assert "<NetworkInterfaceAddress>" not in args_relay_str
+    assert '<NetworkInterface autodetermine="true"/>' in args_relay_str
+    assert "7410-7429:7410-7429/udp" not in args_relay_str
+    assert len(args_relay_str) < 32767
+
+    # 2. Verify standalone peer_ip adds ExternalNetworkAddress & UDP ports on non-Linux hosts
+    monkeypatch.setattr(DockerService, "get_host_os", staticmethod(lambda: "windows"))
+    monkeypatch.setattr(DockerService, "get_host_ip_for_target", staticmethod(lambda _ip: "192.168.1.50"))
+    args_nat = DockerService.build_docker_run_args(
+        image_name="ros2-humble-nav-course:latest",
+        container_name="test_nat_rviz",
+        ros_cmd="ros2 launch turtlebot4_viz view_robot.launch.py",
+        domain_id="2",
+        robot_model="turtlebot4",
+        ws_path="C:/fake/ws",
+        web_port="6080",
+        peer_ip="192.168.1.142",
+    )
+    args_nat_str = " ".join(args_nat)
+    assert "7910-7929:7910-7929/udp" in args_nat_str
+    assert "<ExternalNetworkAddress>192.168.1.50</ExternalNetworkAddress>" in args_nat_str
+    assert "<AllowMulticast>false</AllowMulticast>" in args_nat_str
+
+    # 3. Verify RobotTopicRelayBridge frame caching, replay, and bidirectional forwarding
+    def make_reg_frame(tid: int, topic: str, mtype: str, dur: int = 2) -> bytes:
+        hdr = json.dumps({"id": tid, "topic": topic, "type": mtype, "dur": dur, "rel": 0}).encode("utf-8")
+        body = struct.pack(">BH", 1, len(hdr)) + hdr
+        return struct.pack(">I", len(body)) + body
+
+    def make_msg_frame(tid: int, payload: bytes) -> bytes:
+        body = struct.pack(">BH", 0, tid) + payload
+        return struct.pack(">I", len(body)) + body
+
+    reg_map = make_reg_frame(1, "/my_map", "nav_msgs/msg/OccupancyGrid", dur=2)
+    msg_map = make_msg_frame(1, b"\x00\x01MAP_DATA")
+    reg_tf_static = make_reg_frame(2, "/tf_static", "tf2_msgs/msg/TFMessage", dur=1)
+    msg_tf_1 = make_msg_frame(2, b"TF1")
+    msg_tf_2 = make_msg_frame(2, b"TF2")
+
+    # Fake Paramiko SSH channel & client feeding pre-connect latched frames
+    class FakeChannel:
+        def __init__(self, stream_bytes: bytes):
+            self._buf = bytearray(stream_bytes)
+            self._lock = threading.Lock()
+            self._closed = False
+            self.sent_reverse: list[bytes] = []
+
+        def settimeout(self, _t):
+            pass
+
+        def recv(self, n: int) -> bytes:
+            for _ in range(100):
+                with self._lock:
+                    if self._buf:
+                        chunk = bytes(self._buf[:n])
+                        del self._buf[:n]
+                        return chunk
+                    if self._closed:
+                        return b""
+                time.sleep(0.01)
+            return b""
+
+        def recv_stderr_ready(self) -> bool:
+            return False
+
+        def recv_stderr(self, _n: int) -> bytes:
+            while not self._closed:
+                time.sleep(0.02)
+            return b""
+
+        def sendall(self, data: bytes) -> None:
+            self.sent_reverse.append(data)
+
+        def close(self) -> None:
+            with self._lock:
+                self._closed = True
+
+    class FakeOut:
+        def __init__(self, chan):
+            self.channel = chan
+
+    class FakeStdin:
+        def __init__(self, chan):
+            self._chan = chan
+
+        def close(self) -> None:
+            self._chan.shutdown_write_called = True
+
+        def __del__(self):
+            self.close()
+
+    class FakeTransport:
+        def __init__(self, chan):
+            self._chan = chan
+
+        def open_session(self, timeout=None):  # noqa: ARG002
+            return self._chan
+
+    class FakeSSHClient:
+        def __init__(self, chan, use_transport: bool = True):
+            self._chan = chan
+            self._use_transport = use_transport
+
+        def set_missing_host_key_policy(self, _p):
+            pass
+
+        def connect(self, *_a, **_kw):
+            pass
+
+        def get_transport(self):
+            return FakeTransport(self._chan) if self._use_transport else None
+
+        def exec_command(self, _cmd):
+            return FakeStdin(self._chan), FakeOut(self._chan), None
+
+        def close(self):
+            self._chan.close()
+
+    # Add exec_command & shutdown_write_called tracking on FakeChannel
+    FakeChannel.shutdown_write_called = False
+    FakeChannel.exec_command = lambda self, _cmd: setattr(self, "exec_called", True)
+
+    initial_stream = b"noise\n" + _RELAY_MAGIC + reg_map + msg_map + reg_tf_static + msg_tf_1 + msg_tf_2
+    fake_chan = FakeChannel(initial_stream)
+    import paramiko
+
+    monkeypatch.setattr(paramiko, "SSHClient", lambda: FakeSSHClient(fake_chan, use_transport=True))
+
+    bridge = RobotTopicRelayBridge("192.168.1.142", bind_host="127.0.0.1")
+    port = bridge.start(timeout=5.0)
+    try:
+        assert getattr(fake_chan, "exec_called", False)
+        assert not fake_chan.shutdown_write_called
+        # Allow pump thread to cache initial frames BEFORE Docker client connects
+        time.sleep(0.15)
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as client:
+            client.settimeout(3.0)
+            received = bytearray()
+            expected = _RELAY_MAGIC + reg_map + reg_tf_static + msg_tf_1 + msg_tf_2 + msg_map
+            while len(received) < len(expected):
+                chunk = client.recv(4096)
+                assert chunk
+                received.extend(chunk)
+            assert received[:8] == _RELAY_MAGIC
+            # Verify all reg + latched frames were replayed
+            for part in (reg_map, reg_tf_static, msg_tf_1, msg_tf_2, msg_map):
+                assert part in received
+
+            # Verify reverse message forwarding (RViz2 -> robot)
+            rev_frame = make_msg_frame(9, b"GOAL_POSE")
+            client.sendall(rev_frame)
+            for _ in range(30):
+                if fake_chan.sent_reverse:
+                    break
+                time.sleep(0.02)
+            assert b"".join(fake_chan.sent_reverse) == rev_frame
+    finally:
+        bridge.stop()
+
+    # 4. Verify ModernSimulationLauncher.launch_physical_robot_rviz uses RobotTopicRelayBridge and falls back cleanly
+    import utils as utils_mod
+    from docker_service import DockerState
+
+    win = ModernSimulationLauncher(enable_background_tasks=False)
+    try:
+        win._docker_state = DockerState.RUNNING
+        win.physical_tab.ent_robot_ip.setText("192.168.1.142")
+        win.physical_tab.ent_robot_user.setText("ubuntu")
+        win.physical_tab.ent_robot_password.setText("turtlebot4")
+        win.physical_tab.ent_robot_domain_id.setText("0")
+
+        monkeypatch.setattr(DockerService, "check_docker_running", lambda timeout=4.0: (True, ""))
+        monkeypatch.setattr(DockerService, "is_image_available", lambda image_name=None, timeout=5.0: True)
+        monkeypatch.setattr(DockerService, "is_image_up_to_date", lambda *a, **kw: True)
+        monkeypatch.setattr(DockerService, "stop_container", lambda *a, **kw: (True, ""))
+        monkeypatch.setattr(DockerService, "is_container_running", lambda *a, **kw: False)
+
+        captured_cmds: list[list[str]] = []
+
+        class FakeRunner:
+            def __init__(self, cmd):
+                captured_cmds.append(cmd)
+                self.signals = utils_mod.ProcessRunnerSignals()
+                self._running = False
+
+            def start(self):
+                self._running = False
+                self.signals.finished.emit(0)
+
+            def isRunning(self):
+                return self._running
+
+        class FakeBridge:
+            stopped = 0
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def start(self, timeout=10.0):
+                return 23456
+
+            def stop(self):
+                FakeBridge.stopped += 1
+
+        monkeypatch.setattr("main_window.ProcessRunnerThread", FakeRunner)
+        monkeypatch.setattr("main_window.RobotTopicRelayBridge", FakeBridge)
+
+        win.launch_physical_robot_rviz(robot_ip="192.168.1.142", domain_id="0")
+        for _ in range(30):
+            QtWidgets.QApplication.processEvents()
+            if captured_cmds:
+                break
+            time.sleep(0.02)
+
+        assert len(captured_cmds) == 1
+        cmd_str = " ".join(captured_cmds[0])
+        assert "23456" in cmd_str
+        assert "base64.b64decode" in cmd_str
+        assert FakeBridge.stopped >= 1
+    finally:
+        win.close()
+        QtWidgets.QApplication.processEvents()
+
+
 if __name__ == "__main__":
     print("Running tests...")
     test_theme_palettes_and_stylesheet()
@@ -1088,4 +1341,6 @@ if __name__ == "__main__":
     print("[OK] test_workspace_packages_filtering_and_loose_files passed")
     test_image_missing_prompt_cross_thread_dispatch(pytest.MonkeyPatch())
     print("[OK] test_image_missing_prompt_cross_thread_dispatch passed")
-    print("\nAll 21 test suites passed successfully!")
+    test_robot_topic_relay_bridge_and_docker_args(pytest.MonkeyPatch())
+    print("[OK] test_robot_topic_relay_bridge_and_docker_args passed")
+    print("\nAll 22 test suites passed successfully!")

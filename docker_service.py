@@ -111,14 +111,19 @@ class DockerService:
         return "linux"
 
     @staticmethod
-    def get_host_ip() -> str:
-        """Obtiene la IP local de la máquina anfitriona."""
+    def get_host_ip_for_target(target_ip: str = "8.8.8.8") -> str:
+        """Obtiene la IP local de la máquina anfitriona usada para alcanzar target_ip."""
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.connect(("8.8.8.8", 80))
+                s.connect((target_ip, 80))
                 return s.getsockname()[0]
         except Exception:
             return "127.0.0.1"
+
+    @classmethod
+    def get_host_ip(cls) -> str:
+        """Obtiene la IP local de la máquina anfitriona."""
+        return cls.get_host_ip_for_target("8.8.8.8")
 
     @staticmethod
     def _windows_docker_dirs() -> list[Path]:
@@ -751,12 +756,14 @@ class DockerService:
         ws_path: str,
         web_port: str = "6080",
         peer_ip: str | None = None,
+        relay_port: int | None = None,
     ) -> list[str]:
         """
         Construye la lista de argumentos para ejecutar el contenedor de simulación
         garantizando un montaje de volúmenes seguro en Windows y variables de visualización virtual.
         Si se especifica peer_ip, configura el descubrimiento DDS por unicast directo (CycloneDDS)
-        para comunicar con robots físicos en la red local sin depender de multicast.
+        con ExternalNetworkAddress/mapeo de puertos UDP cuando opera sin puente TCP, o prepara
+        host.docker.internal si se usa el puente de topics sobre SSH (relay_port).
         """
         docker_cmd = [
             "docker",
@@ -802,19 +809,41 @@ class DockerService:
         ]
 
         dds_setup_cmd = ""
+        host_os = cls.get_host_os()
+        if relay_port is not None and host_os == "linux":
+            docker_cmd.extend(["--add-host=host.docker.internal:host-gateway"])
+
         if peer_ip and peer_ip.strip():
             clean_ip = peer_ip.strip()
             docker_cmd.extend([
                 "-e",
                 "CYCLONEDDS_URI=file:///etc/cyclonedds.xml",
             ])
+            ext_addr_xml = ""
+            allow_multicast = "true"
+            if relay_port is None:
+                if host_os == "linux":
+                    docker_cmd.append("--network=host")
+                else:
+                    host_ip = cls.get_host_ip_for_target(clean_ip)
+                    if host_ip and host_ip != "127.0.0.1":
+                        dom_idx = int(domain_id) if str(domain_id).strip().isdigit() else 0
+                        base_port = 7400 + 250 * dom_idx
+                        docker_cmd.extend([
+                            "-p",
+                            f"{base_port + 10}-{base_port + 29}:{base_port + 10}-{base_port + 29}/udp",
+                        ])
+                        ext_addr_xml = f"<ExternalNetworkAddress>{host_ip}</ExternalNetworkAddress>"
+                        allow_multicast = "false"
+
             cyclone_xml = (
                 '<?xml version="1.0" encoding="UTF-8" ?>'
                 '<CycloneDDS xmlns="https://cdds.io/config">'
                 '<Domain id="any">'
                 '<General>'
-                '<NetworkInterfaceAddress>auto</NetworkInterfaceAddress>'
-                '<AllowMulticast>true</AllowMulticast>'
+                '<Interfaces><NetworkInterface autodetermine="true"/></Interfaces>'
+                f"{ext_addr_xml}"
+                f"<AllowMulticast>{allow_multicast}</AllowMulticast>"
                 '</General>'
                 '<Discovery>'
                 '<Peers>'

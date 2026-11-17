@@ -51,6 +51,8 @@ from utils import (
     GUIDE_MARKDOWN,
     AnsiColorParser,
     ProcessRunnerThread,
+    RobotTopicRelayBridge,
+    build_local_relay_shell_cmd,
     ensure_dockerfile_sync,
 )
 
@@ -114,6 +116,7 @@ class ModernSimulationLauncher(QtWidgets.QMainWindow):
         self._container_state: ContainerState = ContainerState.NOT_RUNNING
         self._simulation_ready: bool = False
         self._is_physical_rviz_mode: bool = False
+        self._robot_relay_bridge: RobotTopicRelayBridge | None = None
         self._container_miss_count = 0
         self._is_checking_container: bool = False
         self._container_poll_timer: QtCore.QTimer | None = None
@@ -2077,6 +2080,7 @@ class ModernSimulationLauncher(QtWidgets.QMainWindow):
                     )
                     return
 
+                self._stop_robot_relay()
                 DockerService.stop_container(DEFAULT_CONTAINER_NAME)
 
                 robot_id = self.cbo_robot.currentData()
@@ -2347,11 +2351,70 @@ class ModernSimulationLauncher(QtWidgets.QMainWindow):
                     )
                     return
 
+                self._stop_robot_relay()
                 DockerService.stop_container(DEFAULT_CONTAINER_NAME)
 
+                relay_port: int | None = None
+                relay_bridge: RobotTopicRelayBridge | None = None
+                ssh_user = (
+                    (
+                        getattr(self, "physical_tab", None)
+                        and self.physical_tab.ent_robot_user.text().strip()
+                    )
+                    or str(self.config_store.get("robot_user", "ubuntu"))
+                )
+                ssh_password = (
+                    getattr(self, "physical_tab", None)
+                    and self.physical_tab.ent_robot_password.text().strip()
+                ) or str(self.config_store.get("robot_password", "turtlebot4"))
+                ssh_port_raw = (
+                    getattr(self, "physical_tab", None)
+                    and self.physical_tab.ent_robot_port.text().strip()
+                ) or str(self.config_store.get("robot_port", "22"))
+                remote_ws = (
+                    getattr(self, "physical_tab", None)
+                    and self.physical_tab.ent_robot_ws.text().strip()
+                ) or str(self.config_store.get("robot_remote_ws", "~/turtlebot4_ws"))
+                try:
+                    ssh_port = int(ssh_port_raw) if ssh_port_raw else 22
+                except ValueError:
+                    ssh_port = 22
+
+                if ssh_user:
+                    try:
+                        self._append_log(
+                            f"[Relay ROS 2] Conectando puente de topics vía SSH con {ssh_user}@{ip_to_use}:{ssh_port}...\n"
+                        )
+                        relay_bridge = RobotTopicRelayBridge(
+                            robot_ip=ip_to_use,
+                            user=ssh_user,
+                            password=ssh_password,
+                            port=ssh_port,
+                            domain_id=dom_to_use,
+                            remote_ws=remote_ws,
+                            log_cb=self._append_log,
+                        )
+                        relay_port = relay_bridge.start(timeout=10.0)
+                        self._robot_relay_bridge = relay_bridge
+                        self._append_log(
+                            f"[Relay ROS 2] Puente activo (puerto {relay_port}). "
+                            "Retransmitiendo topics del robot y Create 3 hacia RViz2.\n"
+                        )
+                    except Exception as relay_err:
+                        if relay_bridge is not None:
+                            relay_bridge.stop()
+                            relay_bridge = None
+                        relay_port = None
+                        self._append_log(
+                            f"[Aviso Relay ROS 2] No se pudo iniciar el puente SSH ({relay_err}). "
+                            "Continuando con descubrimiento CycloneDDS directo...\n"
+                        )
+
+                relay_cmd = build_local_relay_shell_cmd(relay_port) if relay_port else ""
                 ros_cmd = (
                     "source /opt/ros/humble/setup.bash && "
                     "if [ -f /ros2_ws/install/setup.bash ]; then source /ros2_ws/install/setup.bash; fi && "
+                    f"{relay_cmd}"
                     "(ros2 launch turtlebot4_viz view_robot.launch.py || rviz2)"
                 )
 
@@ -2364,6 +2427,7 @@ class ModernSimulationLauncher(QtWidgets.QMainWindow):
                     ws_path=ws_path,
                     web_port=web_port,
                     peer_ip=ip_to_use,
+                    relay_port=relay_port,
                 )
 
                 self._append_log(
@@ -2374,6 +2438,7 @@ class ModernSimulationLauncher(QtWidgets.QMainWindow):
                     self._append_log(
                         f"\n[El proceso RViz2 finalizó con código de salida {rc}]\n"
                     )
+                    self._stop_robot_relay(relay_bridge)
                     self._is_physical_rviz_mode = False
                     self.sig_container_status.emit(ContainerState.NOT_RUNNING)
 
@@ -2381,6 +2446,7 @@ class ModernSimulationLauncher(QtWidgets.QMainWindow):
                     self._append_log(
                         f"\n[Error durante la ejecución de RViz2: {err}]\n"
                     )
+                    self._stop_robot_relay(relay_bridge)
                     self._is_physical_rviz_mode = False
                     self.sig_container_status.emit(ContainerState.NOT_RUNNING)
 
@@ -2434,6 +2500,19 @@ class ModernSimulationLauncher(QtWidgets.QMainWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _stop_robot_relay(self, bridge: RobotTopicRelayBridge | None = None):
+        """Detiene el puente SSH de topics del robot físico si está activo."""
+        current = getattr(self, "_robot_relay_bridge", None)
+        if current is None:
+            return
+        if bridge is not None and current is not bridge:
+            return
+        self._robot_relay_bridge = None
+        try:
+            current.stop()
+        except Exception as e:
+            logger.debug("Error al detener puente SSH de topics: %s", e)
+
     def _on_stop_simulation(self):
         if self._container_state in (
             ContainerState.NOT_RUNNING,
@@ -2447,6 +2526,7 @@ class ModernSimulationLauncher(QtWidgets.QMainWindow):
         def _worker():
             try:
                 self._append_log("\nDeteniendo contenedor de simulación...\n")
+                self._stop_robot_relay()
                 ok, msg = DockerService.stop_container(DEFAULT_CONTAINER_NAME)
                 self._append_log(f"{msg}\n")
                 if self.active_sim_thread and self.active_sim_thread.isRunning():
@@ -2940,6 +3020,7 @@ class ModernSimulationLauncher(QtWidgets.QMainWindow):
 
         # En modo de pruebas o sin tareas en segundo plano, cerrar inmediatamente
         if not self._enable_background_tasks:
+            self._stop_robot_relay()
             event.accept()
             return
 
@@ -2953,11 +3034,14 @@ class ModernSimulationLauncher(QtWidgets.QMainWindow):
                 | QtWidgets.QMessageBox.StandardButton.Cancel,
             )
             if answer == QtWidgets.QMessageBox.StandardButton.Yes:
+                self._stop_robot_relay()
                 DockerService.stop_container(DEFAULT_CONTAINER_NAME)
                 event.accept()
             elif answer == QtWidgets.QMessageBox.StandardButton.No:
+                self._stop_robot_relay()
                 event.accept()
             else:
                 event.ignore()
                 return
+        self._stop_robot_relay()
         event.accept()
