@@ -609,6 +609,195 @@ def _write_askpass(content: str, suffix: str) -> str:
     return path
 
 
+def _close_ssh_quietly(client) -> None:
+    """Closes an SSHClient instance ignoring any cleanup errors."""
+    if client is None:
+        return
+    try:
+        client.close()
+    except Exception:
+        pass
+
+
+def _ssh_retry_loop(
+    host: str,
+    port: int = 22,
+    username: str = "ubuntu",
+    password: str | None = None,
+    timeout: float = 10.0,
+    banner_timeout: float = 15.0,
+    auth_timeout: float = 15.0,
+    max_attempts: int = 4,
+    retry_delay: float = 1.0,
+    keepalive_interval: int = 15,
+    log_cb: Callable[[str], None] | None = None,
+    log_prefix: str = "[SSH]",
+    operation_cb: Callable | None = None,
+    should_retry_cb: Callable[[Exception], bool] | None = None,
+):
+    """
+    Shared retry loop for Paramiko SSH connections and operations.
+
+    When a password is provided, agent and local key probing are disabled first so
+    multiple local SSH keys cannot exhaust MaxAuthTries and cause premature
+    'No existing session' disconnects; falls back once to local keys if the server
+    rejects password authentication (BadAuthenticationType).
+    """
+    import paramiko
+
+    def _log(msg: str) -> None:
+        if log_cb:
+            try:
+                log_cb(msg)
+            except Exception:
+                pass
+
+    attempts = max(1, int(max_attempts))
+    effective_password = password if password else None
+    has_password = effective_password is not None
+    use_keys = not has_password
+    tried_key_fallback = False
+    last_exc: Exception | None = None
+
+    attempt = 0
+    while attempt < attempts:
+        attempt += 1
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        connected = False
+        try:
+            client.connect(
+                host,
+                port=port,
+                username=username,
+                password=effective_password,
+                timeout=timeout,
+                banner_timeout=banner_timeout,
+                auth_timeout=auth_timeout,
+                allow_agent=use_keys,
+                look_for_keys=use_keys,
+            )
+            connected = True
+            transport = (
+                client.get_transport() if hasattr(client, "get_transport") else None
+            )
+            if (
+                transport is not None
+                and keepalive_interval > 0
+                and hasattr(transport, "set_keepalive")
+            ):
+                transport.set_keepalive(keepalive_interval)
+
+            if operation_cb is None:
+                return client
+            try:
+                return operation_cb(client)
+            finally:
+                _close_ssh_quietly(client)
+        except paramiko.BadAuthenticationType:
+            _close_ssh_quietly(client)
+            if not connected and has_password and not use_keys and not tried_key_fallback:
+                tried_key_fallback = True
+                use_keys = True
+                attempt -= 1
+                _log(
+                    f"{log_prefix} El servidor rechazó contraseña; "
+                    "probando autenticación con claves SSH locales...\n"
+                )
+                continue
+            raise
+        except paramiko.AuthenticationException:
+            _close_ssh_quietly(client)
+            raise
+        except Exception as e:
+            _close_ssh_quietly(client)
+            last_exc = e
+            can_retry = should_retry_cb(e) if should_retry_cb is not None else True
+            if not can_retry or attempt >= attempts:
+                raise
+            delay = max(0.0, float(retry_delay)) * attempt
+            _log(
+                f"{log_prefix} Intento {attempt}/{attempts} fallido ({e}). "
+                f"Reintentando en {delay:.1f}s...\n"
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+    assert last_exc is not None
+    raise last_exc
+
+
+def connect_ssh_with_retries(
+    host: str,
+    port: int = 22,
+    username: str = "ubuntu",
+    password: str | None = None,
+    timeout: float = 10.0,
+    banner_timeout: float = 15.0,
+    auth_timeout: float = 15.0,
+    max_attempts: int = 4,
+    retry_delay: float = 1.0,
+    keepalive_interval: int = 15,
+    log_cb: Callable[[str], None] | None = None,
+    log_prefix: str = "[SSH]",
+):
+    """Connects to an SSH server using Paramiko with automatic retries on transient errors."""
+    return _ssh_retry_loop(
+        host=host,
+        port=port,
+        username=username,
+        password=password,
+        timeout=timeout,
+        banner_timeout=banner_timeout,
+        auth_timeout=auth_timeout,
+        max_attempts=max_attempts,
+        retry_delay=retry_delay,
+        keepalive_interval=keepalive_interval,
+        log_cb=log_cb,
+        log_prefix=log_prefix,
+        operation_cb=None,
+    )
+
+
+def run_ssh_with_retries(
+    host: str,
+    port: int = 22,
+    username: str = "ubuntu",
+    password: str | None = None,
+    operation_cb: Callable | None = None,
+    timeout: float = 10.0,
+    banner_timeout: float = 15.0,
+    auth_timeout: float = 15.0,
+    max_attempts: int = 4,
+    retry_delay: float = 1.0,
+    keepalive_interval: int = 15,
+    log_cb: Callable[[str], None] | None = None,
+    log_prefix: str = "[SSH]",
+    should_retry_cb: Callable[[Exception], bool] | None = None,
+):
+    """
+    Runs an operation over a fresh Paramiko SSHClient, retrying on transient
+    connection/session failures (e.g. 'No existing session') and always closing
+    the client afterwards.
+    """
+    return _ssh_retry_loop(
+        host=host,
+        port=port,
+        username=username,
+        password=password,
+        timeout=timeout,
+        banner_timeout=banner_timeout,
+        auth_timeout=auth_timeout,
+        max_attempts=max_attempts,
+        retry_delay=retry_delay,
+        keepalive_interval=keepalive_interval,
+        log_cb=log_cb,
+        log_prefix=log_prefix,
+        operation_cb=operation_cb,
+        should_retry_cb=should_retry_cb,
+    )
+
+
 def open_robot_ssh_terminal(
     ip: str, user: str, password: str, port: str, remote_ws: str
 ) -> tuple[bool, str]:
@@ -630,7 +819,17 @@ def open_robot_ssh_terminal(
 
     _clean_stale_askpass_files()
     auth_mode = "con autenticación automática" if password else "solicitando contraseña"
-    ssh = f"ssh -o StrictHostKeyChecking=no {port_opt} -t {user}@{ip}"
+    auth_opts = (
+        "-o PreferredAuthentications=password,keyboard-interactive,publickey "
+        if password
+        else ""
+    )
+    ssh = (
+        "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+        "-o ConnectTimeout=10 -o ConnectionAttempts=3 "
+        "-o ServerAliveInterval=15 -o ServerAliveCountMax=3 "
+        f"{auth_opts}{port_opt} -t {user}@{ip}"
+    )
     sh_askpass = f"#!/bin/sh\necho '{password}'\n"
 
     if sys.platform == "win32":
@@ -1069,8 +1268,6 @@ class RobotTopicRelayBridge:
 
     def start(self, timeout: float = 10.0) -> int:
         """Starts the SSH agent on the robot and local TCP relay server. Returns local port."""
-        import paramiko
-
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((self.bind_host, 0))
@@ -1079,53 +1276,55 @@ class RobotTopicRelayBridge:
         self._srv_sock = srv
         self.local_port = int(srv.getsockname()[1])
 
-        ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        ssh.connect(
-            self.robot_ip,
-            port=self.port,
-            username=self.user,
-            password=self.password,
-            timeout=timeout,
-        )
-        self._ssh = ssh
-
-        ws_candidates = ["~/turtlebot4_ws", "~/ros2_ws"]
-        if self.remote_ws and self.remote_ws.rstrip("/") not in ws_candidates:
-            ws_candidates.insert(0, self.remote_ws.rstrip("/"))
-        ws_setup = " ".join(
-            f"if [ -f {w}/install/setup.bash ]; then source {w}/install/setup.bash >/dev/null 2>&1; fi;"
-            for w in ws_candidates
-        )
-
-        agent_b64 = base64.b64encode(_REMOTE_RELAY_AGENT_PY.encode("utf-8")).decode("ascii")
-        remote_cmd = (
-            "bash -c '"
-            "if [ -f /opt/ros/humble/setup.bash ]; then source /opt/ros/humble/setup.bash >/dev/null 2>&1; "
-            "elif [ -f /opt/ros/jazzy/setup.bash ]; then source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; fi; "
-            "if [ -f /etc/turtlebot4/setup.bash ]; then source /etc/turtlebot4/setup.bash >/dev/null 2>&1; fi; "
-            f"{ws_setup} "
-            f"export ROS_DOMAIN_ID={self.domain_id} RMW_IMPLEMENTATION=rmw_cyclonedds_cpp; unset CYCLONEDDS_URI; "
-            f"exec python3 -u -c \"import base64,sys; exec(base64.b64decode(sys.argv[1]))\" {agent_b64}"
-            "'"
-        )
-
-        transport = ssh.get_transport() if hasattr(ssh, "get_transport") else None
-        if transport is not None:
-            chan = transport.open_session(timeout=timeout)
-            chan.exec_command(remote_cmd)
-        elif hasattr(ssh, "exec_command"):
-            # Keep strong references to stdin/stdout/stderr ChannelFile wrappers so GC
-            # does not close stdin and trigger premature EOF on the remote agent.
-            self._exec_streams = ssh.exec_command(remote_cmd)
-            chan = self._exec_streams[1].channel
-        else:
-            raise RuntimeError("SSH transport not available")
-        self._chan = chan
-        chan.settimeout(timeout)
-
         buf = bytearray()
         try:
+            ssh = connect_ssh_with_retries(
+                host=self.robot_ip,
+                port=self.port,
+                username=self.user,
+                password=self.password,
+                timeout=timeout,
+                max_attempts=3,
+                retry_delay=1.0,
+                log_cb=self._log,
+                log_prefix="[Relay ROS 2]",
+            )
+            self._ssh = ssh
+
+            ws_candidates = ["~/turtlebot4_ws", "~/ros2_ws"]
+            if self.remote_ws and self.remote_ws.rstrip("/") not in ws_candidates:
+                ws_candidates.insert(0, self.remote_ws.rstrip("/"))
+            ws_setup = " ".join(
+                f"if [ -f {w}/install/setup.bash ]; then source {w}/install/setup.bash >/dev/null 2>&1; fi;"
+                for w in ws_candidates
+            )
+
+            agent_b64 = base64.b64encode(_REMOTE_RELAY_AGENT_PY.encode("utf-8")).decode("ascii")
+            remote_cmd = (
+                "bash -c '"
+                "if [ -f /opt/ros/humble/setup.bash ]; then source /opt/ros/humble/setup.bash >/dev/null 2>&1; "
+                "elif [ -f /opt/ros/jazzy/setup.bash ]; then source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; fi; "
+                "if [ -f /etc/turtlebot4/setup.bash ]; then source /etc/turtlebot4/setup.bash >/dev/null 2>&1; fi; "
+                f"{ws_setup} "
+                f"export ROS_DOMAIN_ID={self.domain_id} RMW_IMPLEMENTATION=rmw_cyclonedds_cpp; unset CYCLONEDDS_URI; "
+                f"exec python3 -u -c \"import base64,sys; exec(base64.b64decode(sys.argv[1]))\" {agent_b64}"
+                "'"
+            )
+
+            transport = ssh.get_transport() if hasattr(ssh, "get_transport") else None
+            if transport is not None:
+                chan = transport.open_session(timeout=timeout)
+                chan.exec_command(remote_cmd)
+            elif hasattr(ssh, "exec_command"):
+                # Keep strong references to stdin/stdout/stderr ChannelFile wrappers so GC
+                # does not close stdin and trigger premature EOF on the remote agent.
+                self._exec_streams = ssh.exec_command(remote_cmd)
+                chan = self._exec_streams[1].channel
+            else:
+                raise RuntimeError("SSH transport not available")
+            self._chan = chan
+            chan.settimeout(timeout)
+
             deadline = time.monotonic() + timeout
             while True:
                 idx = buf.find(_RELAY_MAGIC)

@@ -27,6 +27,7 @@ from utils import (
     get_local_package_names,
     open_robot_ssh_terminal,
     ping_device,
+    run_ssh_with_retries,
     sftp_upload_dir,
     subnet_sweep,
 )
@@ -543,6 +544,15 @@ class PhysicalRobotTab(QtWidgets.QWidget):
             wifi_ok, ssid, robot_found, robot_ip, msg = self._last_scan_data
             self._update_ui_status(wifi_ok, ssid, robot_found, robot_ip, msg)
 
+    @staticmethod
+    def _resolve_remote_ws(client, remote_ws: str, user: str) -> str:
+        """Expands a leading '~' in remote_ws using the remote user's $HOME."""
+        if not remote_ws.startswith("~"):
+            return remote_ws
+        _, stdout_h, _ = client.exec_command("echo $HOME")
+        r_home = stdout_h.read().decode("utf-8").strip() or f"/home/{user}"
+        return r_home + remote_ws[1:]
+
     def on_send_code(self):
         """Transfers local workspace source code to the remote robot via incremental SFTP (rsync-like)."""
         robot_ip = self.ent_robot_ip.text().strip()
@@ -584,7 +594,7 @@ class PhysicalRobotTab(QtWidgets.QWidget):
 
         def _worker():
             try:
-                import paramiko
+                import paramiko  # noqa: F401
             except ImportError:
                 self.sig_log_message.emit(
                     "\n[Error Sync] La librería 'paramiko' no está instalada en el entorno Python.\n"
@@ -596,44 +606,49 @@ class PhysicalRobotTab(QtWidgets.QWidget):
                 return
 
             try:
-                client = paramiko.SSHClient()
-                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
                 self.sig_log_message.emit(
                     f"[Sync] Estableciendo conexión SFTP con {user}@{robot_ip}:{port}...\n"
                 )
-                client.connect(
-                    robot_ip, port=port, username=user, password=password, timeout=10.0
+
+                def _sync(client):
+                    target_base = self._resolve_remote_ws(client, remote_ws, user)
+                    remote_src_base = f"{target_base.rstrip('/')}/src"
+                    sftp = client.open_sftp()
+                    try:
+                        t0 = time.time()
+                        total_uploaded = 0
+                        total_skipped = 0
+
+                        for pkg_name, pkg_path in package_dirs:
+                            dest_pkg_dir = f"{remote_src_base}/{pkg_name}"
+                            self.sig_log_message.emit(
+                                f"[Sync] Paquete '{pkg_name}' ({pkg_path} -> {dest_pkg_dir})\n"
+                            )
+                            stats = sftp_upload_dir(
+                                sftp,
+                                pkg_path,
+                                dest_pkg_dir,
+                                log_cb=lambda msg: self.sig_log_message.emit(msg),
+                            )
+                            total_uploaded += getattr(stats, "uploaded", int(stats))
+                            total_skipped += getattr(stats, "skipped", 0)
+
+                        return total_uploaded, total_skipped, time.time() - t0
+                    finally:
+                        try:
+                            sftp.close()
+                        except Exception:
+                            pass
+
+                total_uploaded, total_skipped, elapsed = run_ssh_with_retries(
+                    host=robot_ip,
+                    port=port,
+                    username=user,
+                    password=password,
+                    operation_cb=_sync,
+                    log_cb=lambda msg: self.sig_log_message.emit(msg),
+                    log_prefix="[Sync]",
                 )
-
-                target_base = remote_ws
-                if target_base.startswith("~"):
-                    _, stdout_h, _ = client.exec_command("echo $HOME")
-                    r_home = stdout_h.read().decode("utf-8").strip() or f"/home/{user}"
-                    target_base = r_home + target_base[1:]
-
-                remote_src_base = f"{target_base.rstrip('/')}/src"
-                sftp = client.open_sftp()
-                t0 = time.time()
-                total_uploaded = 0
-                total_skipped = 0
-
-                for pkg_name, pkg_path in package_dirs:
-                    dest_pkg_dir = f"{remote_src_base}/{pkg_name}"
-                    self.sig_log_message.emit(
-                        f"[Sync] Paquete '{pkg_name}' ({pkg_path} -> {dest_pkg_dir})\n"
-                    )
-                    stats = sftp_upload_dir(
-                        sftp,
-                        pkg_path,
-                        dest_pkg_dir,
-                        log_cb=lambda msg: self.sig_log_message.emit(msg),
-                    )
-                    total_uploaded += getattr(stats, "uploaded", int(stats))
-                    total_skipped += getattr(stats, "skipped", 0)
-
-                elapsed = time.time() - t0
-                sftp.close()
-                client.close()
 
                 self.sig_log_message.emit(
                     f"\n[Sync] Sincronización completada con éxito en {elapsed:.1f}s: "
@@ -682,7 +697,7 @@ class PhysicalRobotTab(QtWidgets.QWidget):
 
         def _worker():
             try:
-                import paramiko
+                import paramiko  # noqa: F401
             except ImportError:
                 self.sig_log_message.emit(
                     "\n[Error SSH] La librería 'paramiko' no está instalada en el entorno Python.\n"
@@ -694,15 +709,9 @@ class PhysicalRobotTab(QtWidgets.QWidget):
                 return
 
             try:
-                client = paramiko.SSHClient()
-                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
                 self.sig_log_message.emit(
                     f"[SSH] Conectando a {user}@{robot_ip}:{port}...\n"
                 )
-                client.connect(
-                    robot_ip, port=port, username=user, password=password, timeout=10.0
-                )
-
                 build_cmd = (
                     f"bash -lc '"
                     f"if [ -f /opt/ros/humble/setup.bash ]; then source /opt/ros/humble/setup.bash; "
@@ -710,14 +719,28 @@ class PhysicalRobotTab(QtWidgets.QWidget):
                     f"cd {remote_ws} && colcon build --symlink-install"
                     f"'"
                 )
-                self.sig_log_message.emit(f"[SSH Ejecutando] {build_cmd}\n\n")
+                started_output = False
 
-                _, stdout, _ = client.exec_command(build_cmd, get_pty=True)
-                for line in iter(stdout.readline, ""):
-                    self.sig_log_message.emit(line)
+                def _compile(client):
+                    nonlocal started_output
+                    started_output = False
+                    _, stdout, _ = client.exec_command(build_cmd, get_pty=True)
+                    self.sig_log_message.emit(f"[SSH Ejecutando] {build_cmd}\n\n")
+                    for line in iter(stdout.readline, ""):
+                        started_output = True
+                        self.sig_log_message.emit(line)
+                    return stdout.channel.recv_exit_status()
 
-                rc = stdout.channel.recv_exit_status()
-                client.close()
+                rc = run_ssh_with_retries(
+                    host=robot_ip,
+                    port=port,
+                    username=user,
+                    password=password,
+                    operation_cb=_compile,
+                    log_cb=lambda msg: self.sig_log_message.emit(msg),
+                    log_prefix="[SSH]",
+                    should_retry_cb=lambda _exc: not started_output,
+                )
 
                 if rc == 0:
                     self.sig_log_message.emit(
@@ -841,7 +864,7 @@ class PhysicalRobotTab(QtWidgets.QWidget):
 
         def _worker():
             try:
-                import paramiko
+                import paramiko  # noqa: F401
             except ImportError:
                 self.sig_log_message.emit(
                     "\n[Error Cleanup] La librería 'paramiko' no está instalada en el entorno Python.\n"
@@ -853,74 +876,78 @@ class PhysicalRobotTab(QtWidgets.QWidget):
                 return
 
             try:
-                client = paramiko.SSHClient()
-                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
                 self.sig_log_message.emit(
                     f"[Cleanup] Conectando a {user}@{robot_ip}:{port}...\n"
                 )
-                client.connect(
-                    robot_ip, port=port, username=user, password=password, timeout=10.0
+
+                def _cleanup(client):
+                    target_base = self._resolve_remote_ws(client, remote_ws, user)
+                    remote_src = f"{target_base.rstrip('/')}/src"
+
+                    sftp = client.open_sftp()
+                    remote_packages = set()
+                    try:
+                        for attr in sftp.listdir_attr(remote_src):
+                            if (
+                                stat.S_ISDIR(attr.st_mode)
+                                and not attr.filename.startswith(".")
+                                and attr.filename not in _SFTP_IGNORE_DIRS
+                            ):
+                                remote_packages.add(attr.filename)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            sftp.close()
+                        except Exception:
+                            pass
+
+                    # Find which packages on the robot match the user's host machine
+                    matching_pkgs = sorted(remote_packages & local_pkgs)
+                    if not matching_pkgs:
+                        return remote_src, remote_packages, []
+
+                    self.sig_log_message.emit(
+                        f"[Cleanup] Se encontraron {len(matching_pkgs)} paquete(s) coincidentes para eliminar: {', '.join(matching_pkgs)}\n"
+                    )
+
+                    deleted_pkgs = []
+                    for pkg in matching_pkgs:
+                        # Remove from src, build, and install
+                        del_cmd = (
+                            f"rm -rf "
+                            f"'{remote_src}/{pkg}' "
+                            f"'{target_base.rstrip('/')}/build/{pkg}' "
+                            f"'{target_base.rstrip('/')}/install/{pkg}'"
+                        )
+                        _, stdout_d, _ = client.exec_command(del_cmd)
+                        stdout_d.channel.recv_exit_status()
+                        deleted_pkgs.append(pkg)
+                        self.sig_log_message.emit(
+                            f"  -> [Eliminado del robot] {pkg} (src, build, install)\n"
+                        )
+                    return remote_src, remote_packages, deleted_pkgs
+
+                remote_src, remote_packages, deleted_pkgs = run_ssh_with_retries(
+                    host=robot_ip,
+                    port=port,
+                    username=user,
+                    password=password,
+                    operation_cb=_cleanup,
+                    log_cb=lambda msg: self.sig_log_message.emit(msg),
+                    log_prefix="[Cleanup]",
                 )
 
-                target_base = remote_ws
-                if target_base.startswith("~"):
-                    _, stdout_h, _ = client.exec_command("echo $HOME")
-                    r_home = stdout_h.read().decode("utf-8").strip() or f"/home/{user}"
-                    target_base = r_home + target_base[1:]
-
-                remote_src = f"{target_base.rstrip('/')}/src"
-
-                sftp = client.open_sftp()
-                remote_packages = set()
-                try:
-                    for attr in sftp.listdir_attr(remote_src):
-                        if (
-                            stat.S_ISDIR(attr.st_mode)
-                            and not attr.filename.startswith(".")
-                            and attr.filename not in _SFTP_IGNORE_DIRS
-                        ):
-                            remote_packages.add(attr.filename)
-                except OSError:
-                    pass
-                finally:
-                    sftp.close()
-
-                # Find which packages on the robot match the user's host machine
-                matching_pkgs = sorted(remote_packages & local_pkgs)
-
-                if not matching_pkgs:
+                if not deleted_pkgs:
                     self.sig_log_message.emit(
                         f"\n[Cleanup] No se encontraron paquetes en {remote_src} que coincidan con tu máquina local.\n"
                         f"  (Paquetes remotos encontrados: {', '.join(sorted(remote_packages)) if remote_packages else 'ninguno'})\n"
                     )
-                    client.close()
                     self.sig_show_info.emit(
                         "Borrar código del robot",
                         "No se encontró ningún paquete de tu espacio de trabajo local en el robot.",
                     )
                     return
-
-                self.sig_log_message.emit(
-                    f"[Cleanup] Se encontraron {len(matching_pkgs)} paquete(s) coincidentes para eliminar: {', '.join(matching_pkgs)}\n"
-                )
-
-                deleted_pkgs = []
-                for pkg in matching_pkgs:
-                    # Remove from src, build, and install
-                    del_cmd = (
-                        f"rm -rf "
-                        f"'{remote_src}/{pkg}' "
-                        f"'{target_base.rstrip('/')}/build/{pkg}' "
-                        f"'{target_base.rstrip('/')}/install/{pkg}'"
-                    )
-                    _, stdout_d, _ = client.exec_command(del_cmd)
-                    stdout_d.channel.recv_exit_status()
-                    deleted_pkgs.append(pkg)
-                    self.sig_log_message.emit(
-                        f"  -> [Eliminado del robot] {pkg} (src, build, install)\n"
-                    )
-
-                client.close()
 
                 summary = (
                     f"\n[Cleanup] Operación completada con éxito. Se han eliminado {len(deleted_pkgs)} paquete(s) del TurtleBot 4:\n"

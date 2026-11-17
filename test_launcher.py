@@ -1297,6 +1297,203 @@ def test_robot_topic_relay_bridge_and_docker_args(monkeypatch):
         QtWidgets.QApplication.processEvents()
 
 
+def test_ssh_connection_retries_and_resilience(monkeypatch):
+    """
+    Validates SSH reliability improvements:
+    - connect_ssh_with_retries retries transient 'No existing session' errors,
+      disables key/agent probing when a password is given, and enables keepalive.
+    - Falls back once to key auth on BadAuthenticationType.
+    - Fails fast without retrying on AuthenticationException.
+    - PhysicalRobotTab.on_compile recovers cleanly from transient SSH session failures.
+    - open_robot_ssh_terminal passes ConnectTimeout, ConnectionAttempts, ServerAliveInterval,
+      and UserKnownHostsFile=/dev/null.
+    """
+    import paramiko
+    import utils as utils_mod
+
+    # 1. Transient "No existing session" recovered on 3rd attempt
+    attempts_log = []
+    closed_clients = []
+    keepalives = []
+
+    class FlakyTransport:
+        def set_keepalive(self, interval):
+            keepalives.append(interval)
+
+    class FlakySSHClient:
+        def __init__(self):
+            self.closed = False
+
+        def set_missing_host_key_policy(self, _p):
+            pass
+
+        def connect(self, host, **kwargs):
+            attempts_log.append((host, kwargs))
+            if len(attempts_log) < 3:
+                raise paramiko.SSHException("No existing session")
+
+        def get_transport(self):
+            return FlakyTransport()
+
+        def close(self):
+            self.closed = True
+            closed_clients.append(self)
+
+    monkeypatch.setattr(paramiko, "SSHClient", FlakySSHClient)
+    logs = []
+    client = utils_mod.connect_ssh_with_retries(
+        host="192.168.1.142",
+        port=22,
+        username="ubuntu",
+        password="turtlebot4",
+        max_attempts=4,
+        retry_delay=0.0,
+        log_cb=logs.append,
+    )
+    assert len(attempts_log) == 3
+    assert len(closed_clients) == 2
+    assert keepalives == [15]
+    assert attempts_log[0][1]["allow_agent"] is False
+    assert attempts_log[0][1]["look_for_keys"] is False
+    assert any("No existing session" in msg for msg in logs)
+    assert client is not None
+
+    # 2. BadAuthenticationType falls back once to local SSH keys without consuming retry budget
+    key_fallback_calls = []
+
+    class KeyFallbackSSHClient:
+        def set_missing_host_key_policy(self, _p):
+            pass
+
+        def connect(self, _host, **kwargs):
+            key_fallback_calls.append((kwargs["allow_agent"], kwargs["look_for_keys"]))
+            if not kwargs["allow_agent"]:
+                raise paramiko.BadAuthenticationType("Password auth disabled", ["publickey"])
+
+        def get_transport(self):
+            return None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(paramiko, "SSHClient", KeyFallbackSSHClient)
+    utils_mod.connect_ssh_with_retries(
+        host="192.168.1.142",
+        username="ubuntu",
+        password="turtlebot4",
+        max_attempts=2,
+        retry_delay=0.0,
+    )
+    assert key_fallback_calls == [(False, False), (True, True)]
+
+    # 3. AuthenticationException fails immediately without retries
+    bad_pw_calls = []
+
+    class BadPasswordSSHClient:
+        def set_missing_host_key_policy(self, _p):
+            pass
+
+        def connect(self, _host, **_kwargs):
+            bad_pw_calls.append(1)
+            raise paramiko.AuthenticationException("Authentication failed.")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(paramiko, "SSHClient", BadPasswordSSHClient)
+    with pytest.raises(paramiko.AuthenticationException):
+        utils_mod.connect_ssh_with_retries(
+            host="192.168.1.142",
+            username="ubuntu",
+            password="wrong",
+            max_attempts=4,
+            retry_delay=0.0,
+        )
+    assert len(bad_pw_calls) == 1
+
+    # 4. PhysicalRobotTab.on_compile retries when exec_command hits "No existing session"
+    exec_attempts = []
+
+    class FakeStdout:
+        def __init__(self, lines, rc=0):
+            self._lines = list(lines)
+            self.channel = type("Chan", (), {"recv_exit_status": staticmethod(lambda: rc)})()
+
+        def readline(self):
+            return self._lines.pop(0) if self._lines else ""
+
+    class CompileSSHClient:
+        def set_missing_host_key_policy(self, _p):
+            pass
+
+        def connect(self, *_a, **_kw):
+            pass
+
+        def get_transport(self):
+            return FlakyTransport()
+
+        def exec_command(self, _cmd, get_pty=False):  # noqa: ARG002
+            exec_attempts.append(1)
+            if len(exec_attempts) == 1:
+                raise paramiko.SSHException("No existing session")
+            return None, FakeStdout(["Starting build...\n", "Summary: 1 package finished\n"], rc=0), None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(paramiko, "SSHClient", CompileSSHClient)
+    monkeypatch.setattr(utils_mod.time, "sleep", lambda _s: None)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        config = ConfigStore(config_dir=Path(tmp_dir))
+        tab = PhysicalRobotTab(config, lambda: tmp_dir)
+        tab.ent_robot_ip.setText("192.168.1.142")
+
+        compile_logs = []
+        compile_info = []
+        compile_warnings = []
+        tab.sig_log_message.connect(compile_logs.append)
+        tab.sig_show_info.connect(lambda t, m: compile_info.append((t, m)))
+        tab.sig_show_warning.connect(lambda t, m: compile_warnings.append((t, m)))
+
+        tab.on_compile()
+        for _ in range(50):
+            QtWidgets.QApplication.processEvents()
+            if compile_info or compile_warnings:
+                break
+            time.sleep(0.02)
+
+        assert not compile_warnings
+        assert len(compile_info) == 1
+        assert len(exec_attempts) == 2
+        assert any("Reintentando" in line for line in compile_logs)
+
+    # 5. open_robot_ssh_terminal includes robust OpenSSH options
+    launched_cmds = []
+    monkeypatch.setattr(
+        utils_mod.subprocess,
+        "Popen",
+        lambda cmd, **_kw: launched_cmds.append(cmd),
+    )
+    ok, _msg = utils_mod.open_robot_ssh_terminal(
+        ip="192.168.1.142",
+        user="ubuntu",
+        password="turtlebot4",
+        port="22",
+        remote_ws="~/ros2_ws",
+    )
+    assert ok is True
+    assert len(launched_cmds) == 1
+    cmd_repr = launched_cmds[0] if isinstance(launched_cmds[0], str) else " ".join(launched_cmds[0])
+    for expected_flag in (
+        "ConnectTimeout=10",
+        "ConnectionAttempts=3",
+        "ServerAliveInterval=15",
+        "UserKnownHostsFile=/dev/null",
+    ):
+        assert expected_flag in cmd_repr
+
+
 if __name__ == "__main__":
     print("Running tests...")
     test_theme_palettes_and_stylesheet()
@@ -1343,4 +1540,6 @@ if __name__ == "__main__":
     print("[OK] test_image_missing_prompt_cross_thread_dispatch passed")
     test_robot_topic_relay_bridge_and_docker_args(pytest.MonkeyPatch())
     print("[OK] test_robot_topic_relay_bridge_and_docker_args passed")
-    print("\nAll 22 test suites passed successfully!")
+    test_ssh_connection_retries_and_resilience(pytest.MonkeyPatch())
+    print("[OK] test_ssh_connection_retries_and_resilience passed")
+    print("\nAll 23 test suites passed successfully!")
