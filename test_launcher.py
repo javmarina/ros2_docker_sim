@@ -1494,6 +1494,123 @@ def test_ssh_connection_retries_and_resilience(monkeypatch):
         assert expected_flag in cmd_repr
 
 
+def test_arp_lookup_and_ping_reachability(monkeypatch):
+    """
+    Validates ARP table parsing under non-UTF-8 locales (e.g. Spanish Windows CP850)
+    and ensures ping_device rejects ICMP Destination Net/Host Unreachable responses
+    where Windows ping.exe exits with code 0.
+    """
+    import subprocess
+    import utils as utils_mod
+
+    # 1. get_ip_from_mac must request errors="replace" and parse CP850-decoded ARP output
+    arp_cp850_bytes = (
+        b"Interfaz: 192.168.1.145 --- 0xc\r\n"
+        b"  Direcci\xa2n de Internet          Direcci\xa2n f\xa1sica      Tipo\r\n"
+        b"  192.168.1.1           00-22-6b-6e-41-d3     din\xa0mico\r\n"
+        b"  192.168.1.142         e4-5f-01-bd-05-1a     din\xa0mico\r\n"
+    )
+    captured_arp_kwargs = {}
+
+    def fake_arp_check_output(cmd, **kwargs):
+        if cmd[:2] == ["arp", "-a"]:
+            captured_arp_kwargs.update(kwargs)
+            assert kwargs.get("text") is True
+            assert kwargs.get("errors") == "replace"
+            return arp_cp850_bytes.decode("utf-8", errors=kwargs["errors"])
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(utils_mod.subprocess, "check_output", fake_arp_check_output)
+    assert utils_mod.get_ip_from_mac("e4:5f:01:bd:05:1a") == "192.168.1.142"
+    assert utils_mod.get_ip_from_mac("E4-5F-01-BD-05-1A") == "192.168.1.142"
+    assert utils_mod.get_ip_from_mac("aa:bb:cc:dd:ee:ff") is None
+    assert captured_arp_kwargs.get("errors") == "replace"
+
+    # 2. ping_device must reject exit-code-0 ICMP unreachable replies and accept TTL replies
+    ping_responses = [
+        (
+            "Haciendo ping a 192.168.1.142 con 32 bytes de datos:\n"
+            "Respuesta desde 172.16.18.1: Red de destino inaccesible.\n"
+            "Paquetes: enviados = 1, recibidos = 1, perdidos = 0\n"
+        ),
+        (
+            "Pinging 192.168.1.142 with 32 bytes of data:\n"
+            "Reply from 172.16.18.1: Destination net unreachable.\n"
+            "Packets: Sent = 1, Received = 1, Lost = 0 (0% loss),\n"
+        ),
+        "Respuesta desde 192.168.1.142: bytes=32 tiempo=3ms TTL=64\n",
+        "64 bytes from 192.168.1.142: icmp_seq=1 ttl=64 time=2.1 ms\n",
+    ]
+
+    def fake_ping_check_output(cmd, **kwargs):
+        assert kwargs.get("text") is True
+        assert kwargs.get("errors") == "replace"
+        return ping_responses.pop(0)
+
+    monkeypatch.setattr(utils_mod.subprocess, "check_output", fake_ping_check_output)
+    assert utils_mod.ping_device("192.168.1.142", timeout=0.5) is False
+    assert utils_mod.ping_device("192.168.1.142", timeout=0.5) is False
+    assert utils_mod.ping_device("192.168.1.142", timeout=0.5) is True
+    assert utils_mod.ping_device("192.168.1.142", timeout=0.5) is True
+
+    def fake_ping_fail(cmd, **kwargs):
+        raise subprocess.CalledProcessError(returncode=1, cmd=cmd)
+
+    monkeypatch.setattr(utils_mod.subprocess, "check_output", fake_ping_fail)
+    assert utils_mod.ping_device("192.168.1.142", timeout=0.5) is False
+    assert utils_mod.ping_device("", timeout=0.5) is False
+
+    # 3. PhysicalRobotTab scan behavior on eduroam vs dd-wrt
+    import physical_tab as physical_tab_mod
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        config = ConfigStore(config_dir=Path(tmp_dir))
+        config.set("robot_ip", "192.168.1.142")
+        tab = PhysicalRobotTab(config, lambda: "/fake/ws")
+        tab.load_preferences()
+
+        results = []
+        tab.sig_scan_finished.connect(
+            lambda wifi_ok, ssid, found, ip, msg: results.append(
+                (wifi_ok, ssid, found, ip, msg)
+            )
+        )
+
+        # Case A: eduroam with saved 192.168.1.142 -> not falsely detected
+        monkeypatch.setattr(physical_tab_mod, "get_connected_ssid", lambda: "eduroam")
+        monkeypatch.setattr(physical_tab_mod, "get_local_ip", lambda: "172.16.19.46")
+        monkeypatch.setattr(physical_tab_mod, "get_ip_from_mac", lambda _mac: None)
+        monkeypatch.setattr(physical_tab_mod, "ping_device", lambda _ip, timeout=0.5: False)
+
+        tab.start_robot_scan(deep_sweep=False)
+        for _ in range(50):
+            QtWidgets.QApplication.processEvents()
+            if results:
+                break
+            time.sleep(0.02)
+
+        assert len(results) == 1
+        assert results[0][:4] == (False, "eduroam", False, "")
+
+        # Case B: dd-wrt where ARP lookup finds robot IP
+        results.clear()
+        monkeypatch.setattr(physical_tab_mod, "get_connected_ssid", lambda: "dd-wrt")
+        monkeypatch.setattr(physical_tab_mod, "get_local_ip", lambda: "192.168.1.145")
+        monkeypatch.setattr(
+            physical_tab_mod, "get_ip_from_mac", lambda _mac: "192.168.1.142"
+        )
+
+        tab.start_robot_scan(deep_sweep=False)
+        for _ in range(50):
+            QtWidgets.QApplication.processEvents()
+            if results:
+                break
+            time.sleep(0.02)
+
+        assert len(results) == 1
+        assert results[0][:4] == (True, "dd-wrt", True, "192.168.1.142")
+
+
 if __name__ == "__main__":
     print("Running tests...")
     test_theme_palettes_and_stylesheet()
@@ -1542,4 +1659,6 @@ if __name__ == "__main__":
     print("[OK] test_robot_topic_relay_bridge_and_docker_args passed")
     test_ssh_connection_retries_and_resilience(pytest.MonkeyPatch())
     print("[OK] test_ssh_connection_retries_and_resilience passed")
-    print("\nAll 23 test suites passed successfully!")
+    test_arp_lookup_and_ping_reachability(pytest.MonkeyPatch())
+    print("[OK] test_arp_lookup_and_ping_reachability passed")
+    print("\nAll 24 test suites passed successfully!")

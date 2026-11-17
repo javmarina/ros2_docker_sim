@@ -153,6 +153,7 @@ def get_connected_ssid() -> str | None:
                 out = subprocess.check_output(
                     ["netsh", "wlan", "show", "interfaces"],
                     text=True,
+                    errors="replace",
                     stderr=subprocess.DEVNULL,
                     creationflags=_NO_WINDOW,
                 )
@@ -173,6 +174,7 @@ def get_connected_ssid() -> str | None:
                         "Get-NetConnectionProfile",
                     ],
                     text=True,
+                    errors="replace",
                     stderr=subprocess.DEVNULL,
                     creationflags=_NO_WINDOW,
                 )
@@ -234,6 +236,7 @@ def get_ip_from_mac(target_mac: str) -> str | None:
         output = subprocess.check_output(
             ["arp", "-a"],
             text=True,
+            errors="replace",
             stderr=subprocess.DEVNULL,
             creationflags=_NO_WINDOW,
         )
@@ -259,12 +262,16 @@ def ping_device(ip_address: str, timeout: float = 1.0) -> bool:
     if not ip_address:
         return False
     try:
-        subprocess.check_output(
+        output = subprocess.check_output(
             _ping_cmd(ip_address, timeout),
+            text=True,
+            errors="replace",
             stderr=subprocess.DEVNULL,
             creationflags=_NO_WINDOW,
         )
-        return True
+        # Windows ping.exe exits with 0 on ICMP Destination Net/Host Unreachable;
+        # require an actual Echo Reply line (TTL=...) to confirm reachability.
+        return bool(re.search(r"\bttl=\d+", output, re.IGNORECASE))
     except Exception:
         return False
 
