@@ -256,7 +256,7 @@ def test_robot_registry():
     assert "world:=classroom" in cmd_classroom
     assert "nav2:=true" in cmd_classroom
     assert "localization:=true" in cmd_classroom
-    assert "x:=1.5 y:=1.5" in cmd_classroom
+    assert "x:=0.025 y:=1.5 yaw:=0.0" in cmd_classroom
 
     # Verificar mundo sin mapa con Nav2 (empty -> slam:=true dinámico)
     cmd_empty_nav2 = tb4.build_command(ScenarioId.NAV2, SimulationWorld.EMPTY)

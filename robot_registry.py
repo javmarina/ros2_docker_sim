@@ -233,10 +233,10 @@ def _build_turtlebot4_command(
 
     sc_str = scenario_id.value if isinstance(scenario_id, Enum) else scenario_id
 
-    # Spawn pose: en classroom, spawnear en el corredor despejado (x=1.5, y=1.5) si el usuario no especifica coordenadas
+    # Spawn pose: en classroom, spawnear en el centroide de la abertura izquierda (puerta en x=0.025, y=1.5) si el usuario no especifica coordenadas
     launch_args = args
     if world_enum == SimulationWorld.CLASSROOM and "x:=" not in args and "y:=" not in args:
-        launch_args = f"x:=1.5 y:=1.5 yaw:=0.0 {args}".strip()
+        launch_args = f"x:=0.025 y:=1.5 yaw:=0.0 {args}".strip()
 
     if sc_str == ScenarioId.NAV2.value:
         loc_part = (
