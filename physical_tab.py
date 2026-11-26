@@ -102,7 +102,7 @@ class PhysicalRobotTab(QtWidgets.QWidget):
         wifi_row.addWidget(self.lbl_wifi_badge)
 
         self.lbl_wifi_desc = QtWidgets.QLabel(
-            "Verificando si el PC está conectado a la red Wi-Fi 'dd-wrt' del laboratorio."
+            "Verificando si el PC está conectado a la red Wi-Fi 'dd-wrt' o 'HriLabRobots' del laboratorio."
         )
         self.lbl_wifi_desc.setProperty("secondary", True)
         wifi_row.addWidget(self.lbl_wifi_desc, 1)
@@ -412,7 +412,7 @@ class PhysicalRobotTab(QtWidgets.QWidget):
             try:
                 target_mac = self.config_store.get("robot_mac", DEFAULT_TURTLEBOT4_MAC)
                 ssid = get_connected_ssid()
-                wifi_ok = bool(ssid and "dd-wrt" in ssid.lower())
+                wifi_ok = bool(ssid and ("dd-wrt" in ssid.lower() or "HriLabRobots" in ssid.lower()))
 
                 local_ip = get_local_ip()
                 robot_ip = get_ip_from_mac(target_mac)
@@ -453,7 +453,7 @@ class PhysicalRobotTab(QtWidgets.QWidget):
         if not ssid:
             style_badge(self.lbl_wifi_badge, "Desconectado", "error", self._is_dark)
             self.lbl_wifi_desc.setText(
-                "No se detecta conexión Wi-Fi activa. Conéctate a 'dd-wrt'."
+                "No se detecta conexión Wi-Fi activa. Conéctate a 'dd-wrt' o 'HriLabRobots'."
             )
         elif wifi_ok:
             style_badge(
@@ -465,7 +465,7 @@ class PhysicalRobotTab(QtWidgets.QWidget):
         else:
             style_badge(self.lbl_wifi_badge, f"Red: {ssid}", "warning", self._is_dark)
             self.lbl_wifi_desc.setText(
-                f"Conectado a '{ssid}'. En el laboratorio se requiere la red 'dd-wrt'."
+                f"Conectado a '{ssid}'. En el laboratorio se requiere la red 'dd-wrt' o 'HriLabRobots'."
             )
 
         # 2. Robot MAC & IP

@@ -1560,7 +1560,7 @@ def test_arp_lookup_and_ping_reachability(monkeypatch):
     assert utils_mod.ping_device("192.168.1.142", timeout=0.5) is False
     assert utils_mod.ping_device("", timeout=0.5) is False
 
-    # 3. PhysicalRobotTab scan behavior on eduroam vs dd-wrt
+    # 3. PhysicalRobotTab scan behavior on eduroam vs HriLabRobots
     import physical_tab as physical_tab_mod
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1592,9 +1592,9 @@ def test_arp_lookup_and_ping_reachability(monkeypatch):
         assert len(results) == 1
         assert results[0][:4] == (False, "eduroam", False, "")
 
-        # Case B: dd-wrt where ARP lookup finds robot IP
+        # Case B: HriLabRobots where ARP lookup finds robot IP
         results.clear()
-        monkeypatch.setattr(physical_tab_mod, "get_connected_ssid", lambda: "dd-wrt")
+        monkeypatch.setattr(physical_tab_mod, "get_connected_ssid", lambda: "HriLabRobots")
         monkeypatch.setattr(physical_tab_mod, "get_local_ip", lambda: "192.168.1.145")
         monkeypatch.setattr(
             physical_tab_mod, "get_ip_from_mac", lambda _mac: "192.168.1.142"
@@ -1608,7 +1608,7 @@ def test_arp_lookup_and_ping_reachability(monkeypatch):
             time.sleep(0.02)
 
         assert len(results) == 1
-        assert results[0][:4] == (True, "dd-wrt", True, "192.168.1.142")
+        assert results[0][:4] == (True, "HriLabRobots", True, "192.168.1.142")
 
 
 if __name__ == "__main__":
