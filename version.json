@@ -1,7 +1,7 @@
 {
-  "version": "3.8.2",
-  "release_date": "2026-11-25",
-  "changelog": "Corrección de errores en la conexión SSH",
+  "version": "3.9.0",
+  "release_date": "2026-11-26",
+  "changelog": "Soporte de la nueva red HriLabRobots",
   "download_url": "https://github.com/javmarina/ros2_docker_sim/releases/latest/download/ros2_sim_launcher.exe",
   "archive_url": "https://github.com/javmarina/ros2_docker_sim/archive/refs/heads/main.zip"
 }
