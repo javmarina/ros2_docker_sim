@@ -412,7 +412,7 @@ class PhysicalRobotTab(QtWidgets.QWidget):
             try:
                 target_mac = self.config_store.get("robot_mac", DEFAULT_TURTLEBOT4_MAC)
                 ssid = get_connected_ssid()
-                wifi_ok = bool(ssid and ("dd-wrt" in ssid.lower() or "HriLabRobots" in ssid.lower()))
+                wifi_ok = ssid in ("dd-wrt", "HriLabRobots")
 
                 local_ip = get_local_ip()
                 robot_ip = get_ip_from_mac(target_mac)
